@@ -65,6 +65,33 @@ Sleep 2s
 Type "m"
 Sleep 1s
 
+# One repo and one of its labels, ticked in a list rather than typed. The next
+# repo has no filter yet; coming back finds the label again.
+Type "f"
+Sleep 800ms
+Right
+Sleep 1.2s
+Down@80ms 7
+Sleep 500ms
+Enter
+Sleep 1.8s
+Type "bug"
+Sleep 800ms
+Type " "
+Sleep 1s
+Enter
+Sleep 1.8s
+Up@80ms 7
+Sleep 400ms
+Right
+Sleep 2s
+Left
+Sleep 2.5s
+Left
+Sleep 1s
+Type "f"
+Sleep 800ms
+
 # Actions: the runs of those PRs.
 Type "2"
 Sleep 2.5s
