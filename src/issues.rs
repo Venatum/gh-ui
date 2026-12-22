@@ -3,8 +3,8 @@
 //! `fetch.rs` carries the result, this module decides what it means — so
 //! every rule here is unit-tested without running `gh`.
 
-use crate::config;
-use crate::filters::{self, AuthorFilter, ME, Since};
+use crate::filters::{AuthorFilter, ME, Since, push_label_args};
+use crate::memory::RepoFilters;
 use crate::model::{Author, Label};
 use serde::{Deserialize, Serialize};
 
@@ -110,8 +110,9 @@ impl AssigneeFilter {
     }
 }
 
-/// The Issues tab's filters: their own set, saved in `issuefilters.json`,
-/// so `author:@me` on the PRs tab does not force the same on the issues.
+/// The Issues tab's filters. Their own, so `author:@me` on the PRs tab does
+/// not force the same on the issues; saved in `issuefilters.json`, one set per
+/// repo (see `memory.rs`).
 /// `#[serde(default)]`: a field missing from the file takes its default
 /// instead of failing the whole file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -122,7 +123,9 @@ pub struct IssueFilters {
     /// Logical AND. Empty = no filter.
     pub labels: Vec<String>,
     pub since: Since,
-    /// `None` = all repos; `Some(name)` = a single folder.
+    /// `None` = all repos; `Some(name)` = a single folder. Changed through
+    /// `FilterMemory::switch`: each repo has its own filters.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
 }
 
@@ -143,10 +146,7 @@ impl IssueFilters {
             // No flag for "nobody": only the search has it.
             AssigneeFilter::Nobody => search.push("no:assignee".to_string()),
         }
-        for label in &self.labels {
-            args.push("--label".to_string());
-            args.push(label.clone());
-        }
+        push_label_args(&self.labels, &mut args);
         if let Some(updated) = self.since.updated_qualifier() {
             search.push(updated);
         }
@@ -176,15 +176,6 @@ impl IssueFilters {
     }
 
     // --- keyboard-driven mutations; `forward` = the ←/→ direction ---
-
-    pub fn cycle_repo(&mut self, repos: &[String], forward: bool) {
-        let current = self.repo.as_deref();
-        self.repo = if forward {
-            filters::next_repo(current, repos)
-        } else {
-            filters::prev_repo(current, repos)
-        };
-    }
 
     pub fn cycle_author(&mut self, forward: bool) {
         self.author = if forward {
@@ -223,47 +214,17 @@ impl IssueFilters {
     pub fn set_author(&mut self, text: &str) {
         self.author = AuthorFilter::parse(text);
     }
+}
 
-    /// Stores the labels from the prompt, space-separated as on the PRs tab.
-    pub fn set_labels(&mut self, text: &str) {
-        self.labels = text.split_whitespace().map(str::to_string).collect();
+impl RepoFilters for IssueFilters {
+    fn repo(&self) -> Option<&str> {
+        self.repo.as_deref()
     }
-
-    /// See `filters::reconcile_repo_selection`.
-    pub fn reconcile_repo(&mut self, repos: &[String]) -> Option<String> {
-        filters::reconcile_repo_selection(&mut self.repo, repos)
+    fn set_repo(&mut self, repo: Option<String>) {
+        self.repo = repo;
     }
-
-    // --- persistence ---
-
-    /// Parses the file's contents; a malformed file gives the defaults.
-    /// Split out of `load` so it is testable without the filesystem.
-    fn from_json(content: &str) -> Self {
-        serde_json::from_str(content).unwrap_or_default()
-    }
-
-    /// Reloads the filters, or the defaults if the file is missing/unreadable.
-    pub fn load() -> Self {
-        let Some(path) = config::path("issuefilters.json") else {
-            return Self::default();
-        };
-        match std::fs::read_to_string(&path) {
-            Ok(content) => Self::from_json(&content),
-            Err(_) => Self::default(),
-        }
-    }
-
-    /// Saves the filters as JSON (silent on failure).
-    pub fn save(&self) {
-        let Some(path) = config::path("issuefilters.json") else {
-            return;
-        };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(&path, json);
-        }
+    fn clear_labels(&mut self) {
+        self.labels.clear();
     }
 }
 
@@ -486,35 +447,10 @@ mod tests {
     }
 
     #[test]
-    fn the_repo_cycles_through_the_folder_both_ways() {
-        let repos = vec!["api".to_string(), "web".to_string()];
-        let mut f = IssueFilters::default();
-        f.cycle_repo(&repos, true);
-        assert_eq!(f.repo.as_deref(), Some("api"));
-        f.cycle_repo(&repos, false);
-        assert_eq!(f.repo, None);
-        f.cycle_repo(&repos, false);
-        assert_eq!(f.repo.as_deref(), Some("web"));
-    }
-
-    #[test]
-    fn a_repo_the_folder_does_not_hold_is_dropped_and_named() {
-        let mut f = IssueFilters {
-            repo: Some("ghost".to_string()),
-            ..Default::default()
-        };
-        let dropped = f.reconcile_repo(&["api".to_string()]);
-        assert_eq!(dropped.as_deref(), Some("ghost"));
-        assert_eq!(f.repo, None);
-    }
-
-    #[test]
-    fn typed_author_and_labels_follow_the_prs_tab_rules() {
+    fn a_typed_author_follows_the_prs_tab_rules() {
         let mut f = IssueFilters::default();
         f.set_author("@octocat");
         assert_eq!(f.author, AuthorFilter::Is("octocat".to_string()));
-        f.set_labels("bug  ui");
-        assert_eq!(f.labels, ["bug", "ui"]);
     }
 
     #[test]
@@ -527,13 +463,12 @@ mod tests {
             repo: Some("api".to_string()),
         };
         let json = serde_json::to_string(&f).unwrap();
-        assert_eq!(IssueFilters::from_json(&json), f);
+        assert_eq!(serde_json::from_str::<IssueFilters>(&json).unwrap(), f);
     }
 
     #[test]
-    fn a_malformed_or_partial_file_falls_back_to_the_defaults() {
-        assert_eq!(IssueFilters::from_json("not json"), IssueFilters::default());
-        let partial = IssueFilters::from_json(r#"{"assignee":"Me"}"#);
+    fn a_missing_field_takes_its_default() {
+        let partial: IssueFilters = serde_json::from_str(r#"{"assignee":"Me"}"#).unwrap();
         assert_eq!(partial.assignee, AssigneeFilter::Me);
         assert_eq!(partial.since, Since::Off);
     }

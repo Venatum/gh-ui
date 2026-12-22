@@ -856,7 +856,7 @@ impl Columns {
     /// Parses the config's contents. Split out of `load` so the behaviour that
     /// matters — parse, then normalize layouts — is testable without
     /// touching the filesystem. An unreadable or malformed file yields the
-    /// defaults, like `Filters::load` does.
+    /// defaults, like `FilterMemory::load` does.
     fn from_json(content: &str) -> Self {
         let mut columns: Self = serde_json::from_str(content).unwrap_or_default();
         // Every normalize call is unconditional: they run even when the file
@@ -873,7 +873,7 @@ impl Columns {
     }
 
     /// Reloads the layout, falling back to the defaults if the file is
-    /// missing or unreadable — the same lenient behaviour as `Filters::load`.
+    /// missing or unreadable — the same lenient behaviour as `FilterMemory::load`.
     /// Always normalized, so a partial or outdated file still yields a
     /// complete layout.
     pub fn load() -> Self {

@@ -3,12 +3,14 @@
 use crate::columns::Columns;
 use crate::detail::{DetailKey, DetailView};
 use crate::fetch::{
-    self, ChecksResult, DetailResult, FetchResult, IssuesResult, Job, Loaded, MorePrsResult,
-    ReleasesResult, ReposResult, RunsResult,
+    self, ChecksResult, DetailResult, FetchResult, IssuesResult, Job, LabelsResult, Loaded,
+    MorePrsResult, ReleasesResult, ReposResult, RunsResult,
 };
-use crate::filters::Filters;
+use crate::filters::{self, Filters};
 use crate::gh::{self, RUN_DISPLAY_LIMIT};
 use crate::issues::{Issue, IssueFilters, IssuesTab};
+use crate::labels::LabelPicker;
+use crate::memory::FilterMemory;
 use crate::model::{ChecksState, Pr, Run};
 use crate::pages::{self, PrPages, PrRow};
 use crate::refresh::{AutoRefresh, RefreshSettings};
@@ -48,8 +50,7 @@ impl Login {
 #[derive(Clone, Copy, PartialEq)]
 pub enum InputKind {
     Author,
-    Label,
-    /// The `/` search. Unlike the two above it applies live, on every
+    /// The `/` search. Unlike the author it applies live, on every
     /// keystroke, and is never sent to `gh`.
     Search,
 }
@@ -262,6 +263,16 @@ pub struct App {
     pub should_quit: bool,
 
     pub filters: Filters,
+    /// The other repos' PR filters: each repo has its own.
+    filter_memory: FilterMemory<Filters>,
+    /// The same, for the Issues tab.
+    issue_filter_memory: FilterMemory<IssueFilters>,
+    /// The label picker, while open.
+    pub label_picker: Option<LabelPicker>,
+    /// The labels of the repos whose picker was opened, until gh-ui quits.
+    labels: HashMap<String, Vec<String>>,
+    /// The repos whose labels are on their way.
+    labels_loading: HashSet<String>,
     /// Column order and visibility, per tab (key `c`).
     pub columns: Columns,
     pub repos: Vec<String>,
@@ -301,7 +312,7 @@ pub struct App {
     /// "Loading…" that the reload writes over it.
     notice: Option<String>,
 
-    /// Input in progress (author/label): `None` = not in input mode.
+    /// Input in progress (author/search): `None` = not in input mode.
     pub input_kind: Option<InputKind>,
     pub input_buffer: String,
     /// A yes/no prompt waiting for its answer (clone, quit).
@@ -387,6 +398,8 @@ pub enum EnterAction {
 impl App {
     pub fn new(root: PathBuf) -> Self {
         let (tx, rx) = mpsc::channel();
+        let (filter_memory, filters) = FilterMemory::load("filters.json", &root);
+        let (issue_filter_memory, issue_filters) = FilterMemory::load("issuefilters.json", &root);
         Self {
             root,
             prs: Vec::new(),
@@ -396,7 +409,12 @@ impl App {
             loading: false,
             spinner_frame: 0,
             should_quit: false,
-            filters: Filters::load(),
+            filters,
+            filter_memory,
+            issue_filter_memory,
+            label_picker: None,
+            labels: HashMap::new(),
+            labels_loading: HashSet::new(),
             columns: Columns::load(),
             repos: Vec::new(),
             pending_job: None,
@@ -430,7 +448,7 @@ impl App {
             repo_tab: ReposTab::with_owner(RepoSettings::load().owner),
             repo_table_state: TableState::default(),
             issue_tab: IssuesTab {
-                filters: IssueFilters::load(),
+                filters: issue_filters,
                 ..Default::default()
             },
             issue_table_state: TableState::default(),
@@ -625,7 +643,8 @@ impl App {
     /// it anyway to build the list it returns.
     fn reconcile_with_the_folder(&mut self) {
         self.repos = gh::discover_repos(&self.root).unwrap_or_default();
-        if let Some(dropped) = self.filters.reconcile_repo(&self.repos) {
+        if let Some(dropped) = filters::missing_repo(self.filters.repo.as_deref(), &self.repos) {
+            self.filter_memory.switch(&mut self.filters, None);
             self.notice = Some(format!("repo \"{dropped}\" is not here, showing all"));
         }
     }
@@ -659,6 +678,7 @@ impl App {
             || self.issue_tab.loading
             || self.release_tab.loading
             || self.repo_tab.cloning
+            || !self.labels_loading.is_empty()
             || self.detail.as_ref().is_some_and(|view| view.loading)
     }
 
@@ -715,7 +735,10 @@ impl App {
     /// into the Issues tab's next line, not the PRs'.
     fn reconcile_issue_repo(&mut self) {
         self.repos = gh::discover_repos(&self.root).unwrap_or_default();
-        if let Some(dropped) = self.issue_tab.filters.reconcile_repo(&self.repos) {
+        let selected = self.issue_tab.filters.repo.as_deref();
+        if let Some(dropped) = filters::missing_repo(selected, &self.repos) {
+            self.issue_filter_memory
+                .switch(&mut self.issue_tab.filters, None);
             self.issue_tab.notice = Some(format!("repo \"{dropped}\" is not here, showing all"));
         }
     }
@@ -839,6 +862,10 @@ impl App {
                 }
                 Loaded::Issues(result) => {
                     self.apply_issues(result);
+                    Vec::new()
+                }
+                Loaded::Labels(result) => {
+                    self.apply_labels(result);
                     Vec::new()
                 }
                 Loaded::Releases(result) => {
@@ -1229,11 +1256,9 @@ impl App {
             FilterField::NotReviewedByMe => self.filters.toggle_unreviewed(),
             FilterField::ReviewAsked => self.filters.toggle_review_requested(),
             FilterField::Repo => {
-                if forward {
-                    self.filters.cycle_repo(&self.repos);
-                } else {
-                    self.filters.cycle_repo_prev(&self.repos);
-                }
+                let current = self.filters.repo.as_deref();
+                let repo = filters::step_repo(current, &self.repos, forward);
+                self.filter_memory.switch(&mut self.filters, repo);
             }
             // View filters: local, so no re-fetch and nothing saved to disk.
             FilterField::OnlyPrRuns => {
@@ -1305,7 +1330,7 @@ impl App {
                     self.filters.cycle_author_back();
                 }
             }
-            // text field: edited with Enter, not with ←/→
+            // picked in a list opened with Enter, not with ←/→
             FilterField::Label => return,
             // Issues tab only: handled by `issue_filter_change`.
             FilterField::Assignee => return,
@@ -1313,11 +1338,12 @@ impl App {
         self.settle_filter_change(field);
     }
 
-    /// Enter on the focused field: opens the input (text) or advances (others).
+    /// Enter on the focused field: opens the input (author) or the list
+    /// (labels), or advances (others).
     pub fn filter_activate(&mut self) {
         match self.active_fields().get(self.filter_cursor) {
             Some(FilterField::Author) => self.start_input(InputKind::Author),
-            Some(FilterField::Label) => self.start_input(InputKind::Label),
+            Some(FilterField::Label) => self.open_label_picker(),
             _ => {
                 self.filter_change(true);
                 // Enter means the choice is made: no other press to wait for.
@@ -1332,7 +1358,7 @@ impl App {
     }
 
     fn apply_filter_change(&mut self, field: FilterField) {
-        self.filters.save();
+        self.filter_memory.save(&self.filters);
         self.refresh_job(self.job_after_change(field));
     }
 
@@ -1340,7 +1366,7 @@ impl App {
     /// stop, so cycling through values does not load each one on the way.
     /// `on_tick` starts it once the moment set here has passed.
     fn settle_filter_change(&mut self, field: FilterField) {
-        self.filters.save();
+        self.filter_memory.save(&self.filters);
         let job = self.job_after_change(field);
         // Merged like `pending_job`: Repo then Since must still reload both.
         let job = match self.filter_reload {
@@ -1371,20 +1397,94 @@ impl App {
         // other immutably is allowed, as long as it is done field by field.
         let f = &mut self.issue_tab.filters;
         match field {
-            FilterField::Repo => f.cycle_repo(&self.repos, forward),
+            FilterField::Repo => {
+                let repo = filters::step_repo(f.repo.as_deref(), &self.repos, forward);
+                self.issue_filter_memory.switch(f, repo);
+            }
             FilterField::Author => f.cycle_author(forward),
             FilterField::Assignee => f.cycle_assignee(forward),
             FilterField::Since => f.cycle_since(forward),
-            // text field: edited with Enter, not with ←/→
+            // picked in a list opened with Enter, not with ←/→
             _ => return,
         }
-        self.issue_tab.filters.save();
+        self.issue_filter_memory.save(&self.issue_tab.filters);
         self.issue_filter_reload = Some(Instant::now() + FILTER_SETTLE);
     }
 
     fn apply_issue_filter_change(&mut self) {
-        self.issue_tab.filters.save();
+        self.issue_filter_memory.save(&self.issue_tab.filters);
         self.refresh_issues();
+    }
+
+    // --- label picker ---
+
+    /// Opens the list of the selected repo's labels, on the PRs or the Issues
+    /// tab. Labels belong to a repo: nothing to open on "all".
+    fn open_label_picker(&mut self) {
+        let (repo, ticked) = if self.active_tab == Tab::Issues {
+            (&self.issue_tab.filters.repo, &self.issue_tab.filters.labels)
+        } else {
+            (&self.filters.repo, &self.filters.labels)
+        };
+        let Some(repo) = repo.clone() else {
+            return;
+        };
+        let known = self.labels.get(&repo).map(Vec::as_slice);
+        // Loaded on the first opening only — or still on their way, if the
+        // list was closed before they came. `insert`: false if already there.
+        let ask = known.is_none() && self.labels_loading.insert(repo.clone());
+        self.label_picker = Some(LabelPicker::new(repo.clone(), ticked, known));
+        if ask {
+            fetch::spawn_labels(self.root.clone(), repo, self.tx.clone());
+        }
+    }
+
+    /// Stores a repo's labels, for the open picker if it is about that repo,
+    /// and for the next openings. A failure is not kept: reopening asks again.
+    fn apply_labels(&mut self, result: LabelsResult) {
+        self.labels_loading.remove(&result.repo);
+        if let Some(picker) = &mut self.label_picker
+            && picker.repo == result.repo
+        {
+            picker.loaded(result.labels.as_deref().map_err(String::as_str));
+        }
+        if let Ok(labels) = result.labels {
+            self.labels.insert(result.repo, labels);
+        }
+    }
+
+    /// Esc: closes the picker, the filter untouched.
+    pub fn close_label_picker(&mut self) {
+        self.label_picker = None;
+    }
+
+    /// Enter: filters on the ticked labels. Nothing reloads if they are the
+    /// same as before.
+    pub fn commit_label_picker(&mut self) {
+        let Some(picker) = self.label_picker.take() else {
+            return;
+        };
+        let issues = self.active_tab == Tab::Issues;
+        let selected = if issues {
+            &self.issue_tab.filters.repo
+        } else {
+            &self.filters.repo
+        };
+        // A load may have found the repo's folder gone, and fallen back to
+        // "all": these labels are not for it.
+        if selected.as_ref() != Some(&picker.repo) {
+            return;
+        }
+        let Some(labels) = picker.chosen() else {
+            return;
+        };
+        if issues {
+            self.issue_tab.filters.labels = labels;
+            self.apply_issue_filter_change();
+        } else {
+            self.filters.labels = labels;
+            self.apply_filter_change(FilterField::Label);
+        }
     }
 
     // --- column panel ---
@@ -1593,15 +1693,16 @@ impl App {
             .select(if rows == 0 { None } else { Some(0) });
     }
 
-    // --- input mode (author / label / search) ---
+    // --- input mode (author / search) ---
 
     pub fn is_input_mode(&self) -> bool {
         self.input_kind.is_some()
     }
 
-    /// Is any prompt open, text or yes/no? Holds the auto-refresh.
+    /// Is any prompt open: text, yes/no, or the label picker? Holds the
+    /// auto-refresh.
     pub fn is_prompt_open(&self) -> bool {
-        self.input_kind.is_some() || self.confirm.is_some()
+        self.input_kind.is_some() || self.confirm.is_some() || self.label_picker.is_some()
     }
 
     /// Opens the prompt, pre-filled with the filter's current value.
@@ -1609,9 +1710,7 @@ impl App {
         let issues = self.active_tab == Tab::Issues;
         self.input_buffer = match kind {
             InputKind::Author if issues => self.issue_tab.filters.author.to_input(),
-            InputKind::Label if issues => self.issue_tab.filters.labels.join(" "),
             InputKind::Author => self.filters.author.to_input(),
-            InputKind::Label => self.filters.labels.join(" "),
             InputKind::Search => self.search.clone(),
         };
         self.input_kind = Some(kind);
@@ -1654,23 +1753,14 @@ impl App {
             Some(InputKind::Author) if issues => {
                 self.issue_tab.filters.set_author(&self.input_buffer)
             }
-            Some(InputKind::Label) if issues => {
-                self.issue_tab.filters.set_labels(&self.input_buffer)
-            }
             Some(InputKind::Author) => self.filters.set_author(&self.input_buffer),
-            Some(InputKind::Label) => self.filters.set_labels(&self.input_buffer),
             None => return,
         }
-        let field = if self.input_kind == Some(InputKind::Author) {
-            FilterField::Author
-        } else {
-            FilterField::Label
-        };
         self.input_cancel();
         if issues {
             self.apply_issue_filter_change();
         } else {
-            self.apply_filter_change(field);
+            self.apply_filter_change(FilterField::Author);
         }
     }
 
@@ -2183,6 +2273,7 @@ mod tests {
     use crate::fetch::DetailResult;
     use crate::filters::{AuthorFilter, ReviewFilter};
     use crate::issues::{AssigneeFilter, sample_issue};
+    use crate::labels::LabelLoad;
     use crate::model::sample_pr;
     use crate::releases::{RepoRelease, sample_row};
     use crate::repos::{CloneEvent, LocalRepo, RepoFilters, sample_repo};
@@ -3926,16 +4017,212 @@ mod tests {
         assert!(app.issue_tab.pending);
     }
 
+    // --- filters per repo, label picker ---
+
+    /// Marks `repo`'s labels as on their way, so opening the picker waits for
+    /// the test's answer instead of running `gh`.
+    fn labels_in_flight(app: &mut App, repo: &str) {
+        app.labels_loading.insert(repo.to_string());
+    }
+
+    fn answer_labels(app: &mut App, repo: &str, labels: Result<&[&str], &str>) {
+        app.tx
+            .send(Loaded::Labels(LabelsResult {
+                repo: repo.to_string(),
+                labels: labels
+                    .map(|names| names.iter().map(|n| n.to_string()).collect())
+                    .map_err(str::to_string),
+            }))
+            .unwrap();
+        app.on_tick();
+    }
+
+    /// The PRs panel on `Label`, with `api` selected.
+    fn app_on_api_labels() -> App {
+        let mut app = app_on(FilterField::Label);
+        app.filters.repo = Some("api".to_string());
+        labels_in_flight(&mut app, "api");
+        app
+    }
+
     #[test]
-    fn the_label_prompt_opens_prefilled_with_the_issue_labels() {
+    fn changing_repo_swaps_the_pr_filters() {
+        let mut app = app_on(FilterField::Repo);
+        app.repos = vec!["api".to_string(), "web".to_string()];
+
+        app.filter_change(true); // api
+        app.toggle_mine();
+        app.filters.labels = vec!["bug".to_string()];
+        let api = app.filters.clone();
+
+        app.filter_change(true); // web, never visited
+        let untouched = Filters {
+            repo: Some("web".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(app.filters, untouched);
+
+        app.filter_change(false); // back to api
+        assert_eq!(app.filters, api);
+    }
+
+    #[test]
+    fn changing_repo_swaps_the_issue_filters_and_leaves_the_pr_ones() {
         let mut app = issues_app();
-        app.issue_tab.filters.labels = vec!["bug".to_string(), "ui".to_string()];
+        app.repos = vec!["api".to_string(), "web".to_string()];
+        app.filters.no_draft = true;
+        app.filter_cursor = 0; // Repo
+
+        app.filter_change(true); // api
+        app.issue_tab.filters.assignee = AssigneeFilter::Me;
+        app.filter_change(true); // web
+        assert_eq!(app.issue_tab.filters.assignee, AssigneeFilter::Any);
+        app.filter_change(false);
+        assert_eq!(app.issue_tab.filters.assignee, AssigneeFilter::Me);
+        assert!(app.filters.no_draft);
+    }
+
+    /// The folder lost the repo: "all" shows with its own filters, not with
+    /// those of the repo that is gone.
+    #[test]
+    fn falling_back_to_all_drops_the_missing_repos_filters() {
+        let root = scratch_dir("fallback-filters");
+        std::fs::create_dir_all(root.join("web").join(".git")).unwrap();
+        let mut app = App::new(root.clone());
+        app.filters.repo = Some("ghost".to_string());
+        app.filters.labels = vec!["bug".to_string()];
+
+        app.reconcile_with_the_folder();
+
+        assert_eq!(app.filters, Filters::default());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn enter_on_label_does_nothing_on_all() {
+        let mut app = app_on(FilterField::Label);
+        app.filter_activate();
+        assert!(app.label_picker.is_none());
+        assert!(app.labels_loading.is_empty());
+        assert_eq!(app.pending_job, None);
+    }
+
+    #[test]
+    fn ticked_labels_go_to_the_filter_and_reload_the_prs() {
+        let mut app = app_on_api_labels();
+        app.filter_activate();
+        answer_labels(&mut app, "api", Ok(&["bug", "good first issue"]));
+
+        let picker = app.label_picker.as_mut().expect("the picker is open");
+        picker.down();
+        picker.toggle();
+        app.commit_label_picker();
+
+        assert!(app.label_picker.is_none());
+        assert_eq!(app.filters.labels, ["good first issue"]);
+        assert_eq!(app.pending_job, Some(Job::Prs));
+    }
+
+    #[test]
+    fn the_issues_picker_edits_the_issue_labels() {
+        let mut app = issues_app();
+        app.issue_tab.filters.repo = Some("api".to_string());
+        app.issue_tab.filters.labels = vec!["bug".to_string()];
         app.filter_cursor = fields_for(Tab::Issues)
             .iter()
             .position(|f| *f == FilterField::Label)
             .unwrap();
+        labels_in_flight(&mut app, "api");
         app.filter_activate();
-        assert_eq!(app.input_buffer, "bug ui");
+
+        app.label_picker.as_mut().unwrap().toggle();
+        app.commit_label_picker();
+
+        assert!(app.issue_tab.filters.labels.is_empty());
+        assert!(app.issue_tab.pending);
+        assert_eq!(app.pending_job, None, "the PRs do not reload");
+    }
+
+    #[test]
+    fn esc_or_unchanged_ticks_reload_nothing() {
+        let mut app = app_on_api_labels();
+        app.filters.labels = vec!["bug".to_string()];
+
+        app.filter_activate();
+        app.label_picker.as_mut().unwrap().toggle();
+        app.close_label_picker();
+        assert_eq!(app.filters.labels, ["bug"]);
+
+        app.filter_activate();
+        app.commit_label_picker();
+        assert_eq!(app.filters.labels, ["bug"]);
+        assert_eq!(app.pending_job, None);
+    }
+
+    #[test]
+    fn labels_are_asked_once_and_an_answer_after_esc_is_kept() {
+        let mut app = app_on_api_labels();
+        app.filter_activate();
+        app.close_label_picker();
+        answer_labels(&mut app, "api", Ok(&["bug"]));
+
+        app.filter_activate();
+        assert_eq!(app.label_picker.unwrap().rows(), [("bug", false)]);
+        assert!(app.labels_loading.is_empty(), "not asked again");
+    }
+
+    #[test]
+    fn labels_of_another_repo_do_not_reach_the_open_picker() {
+        let mut app = app_on_api_labels();
+        app.filter_activate();
+        labels_in_flight(&mut app, "web");
+        answer_labels(&mut app, "web", Ok(&["css"]));
+
+        assert!(app.label_picker.as_ref().unwrap().rows().is_empty());
+        assert_eq!(app.labels["web"], ["css"]);
+        assert!(app.labels_loading.contains("api"));
+    }
+
+    #[test]
+    fn a_failed_label_load_is_not_kept() {
+        let mut app = app_on_api_labels();
+        app.filter_activate();
+        answer_labels(&mut app, "api", Err("no network"));
+
+        assert_eq!(
+            app.label_picker.as_ref().unwrap().load,
+            LabelLoad::Failed("no network".to_string())
+        );
+        assert!(!app.labels.contains_key("api"));
+        assert!(!app.labels_loading.contains("api"), "reopening asks again");
+    }
+
+    #[test]
+    fn a_held_reload_waits_for_the_label_picker() {
+        let mut app = app_on_api_labels();
+        app.filter_reload = Some((Job::Prs, Instant::now()));
+        app.filter_activate();
+
+        app.on_tick();
+        assert_eq!(app.pending_job, None);
+
+        app.close_label_picker();
+        app.on_tick();
+        assert_eq!(app.pending_job, Some(Job::Prs));
+    }
+
+    #[test]
+    fn labels_picked_for_a_repo_since_gone_do_not_land_on_all() {
+        let mut app = app_on_api_labels();
+        app.filter_activate();
+        answer_labels(&mut app, "api", Ok(&["bug"]));
+        app.label_picker.as_mut().unwrap().toggle();
+        app.filter_memory.switch(&mut app.filters, None);
+
+        app.commit_label_picker();
+
+        assert!(app.filters.labels.is_empty());
+        assert_eq!(app.pending_job, None);
     }
 
     #[test]

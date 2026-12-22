@@ -86,17 +86,21 @@ where
     S: AsRef<str>,
 {
     let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
-    let mut cmd = Command::new("gh");
-    cmd.args(&args);
-    if let Some(dir) = dir {
-        cmd.current_dir(dir);
-    }
-    let output = cmd
-        .output()
-        .context("launching `gh` (is it installed and in the PATH?)")?;
+    let output = run_gh(&args, dir)?;
     // The first two words name the command: `gh pr list`, `gh repo list`…
     let what = format!("gh {}", args[..args.len().min(2)].join(" "));
     parse_gh_output(&what, &output)
+}
+
+/// Runs `gh <args>`, in `dir` when given, whatever it answers.
+fn run_gh(args: &[&str], dir: Option<&Path>) -> Result<Output> {
+    let mut cmd = Command::new("gh");
+    cmd.args(args);
+    if let Some(dir) = dir {
+        cmd.current_dir(dir);
+    }
+    cmd.output()
+        .context("launching `gh` (is it installed and in the PATH?)")
 }
 
 /// What `gh` answered, as `T`: its JSON when it succeeded, otherwise its
@@ -195,6 +199,39 @@ fn issue_list_args(filters: &IssueFilters) -> Vec<String> {
     .collect();
     args.extend(filters.to_gh_args());
     args
+}
+
+/// Most labels asked for (`gh`'s default is 30).
+const LABEL_LIMIT: &str = "1000";
+
+/// The names of every label of the repo in `repo_dir`, for the label picker.
+pub fn fetch_labels(repo_dir: &Path) -> Result<Vec<String>> {
+    let args = [
+        "label",
+        "list",
+        "--sort",
+        "name",
+        "--limit",
+        LABEL_LIMIT,
+        "--json",
+        "name",
+    ];
+    parse_labels(&run_gh(&args, Some(repo_dir))?)
+}
+
+/// The label names in what `gh label list` answered. A repo without labels
+/// gets nothing at all printed, where the other lists print `[]`.
+fn parse_labels(output: &Output) -> Result<Vec<String>> {
+    /// The rest of what `gh` knows (color, description) is not shown.
+    #[derive(serde::Deserialize)]
+    struct Name {
+        name: String,
+    }
+    if output.status.success() && output.stdout.trim_ascii().is_empty() {
+        return Ok(Vec::new());
+    }
+    let labels: Vec<Name> = parse_gh_output("gh label list", output)?;
+    Ok(labels.into_iter().map(|label| label.name).collect())
 }
 
 /// Runs `gh issue list` (with the filters) in `repo_dir` and parses the JSON.
@@ -766,6 +803,20 @@ mod tests {
         let err =
             parse_gh_output::<Vec<u64>>("gh pr list", &gh_output(1, "", "HTTP 404\n")).unwrap_err();
         assert_eq!(err.to_string(), "`gh pr list` failed: HTTP 404");
+    }
+
+    /// `gh label list` prints nothing, not `[]`, for a repo without labels.
+    #[cfg(unix)]
+    #[test]
+    fn a_repo_without_labels_is_not_an_error() {
+        let labels = |code, stdout, stderr| parse_labels(&gh_output(code, stdout, stderr));
+        assert!(labels(0, "", "").unwrap().is_empty());
+        assert_eq!(
+            labels(0, r#"[{"name":"bug"},{"name":"good first issue"}]"#, "").unwrap(),
+            ["bug", "good first issue"]
+        );
+        let err = labels(1, "", "HTTP 404").unwrap_err();
+        assert_eq!(err.to_string(), "`gh label list` failed: HTTP 404");
     }
 
     #[cfg(unix)]

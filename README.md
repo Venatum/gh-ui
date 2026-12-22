@@ -326,7 +326,7 @@ you are back on it.
 | `↑/↓`, `j/k` | choose a filter                                    |
 | `←/→`, `h/l` | change its value (cycles its values, or ticks a box) |
 | `space`      | change its value, as `→`                           |
-| `enter`      | edit `author` / `label(s)` (text input); elsewhere, as `→` |
+| `enter`      | type an `author`, pick the `label(s)`; elsewhere, as `→` |
 | `esc`, `f`   | close the panel                                    |
 | `q`          | quit                                               |
 
@@ -352,6 +352,24 @@ Each tab has its own filters:
 - **Repos**: `owner` (your account, then your orgs), `archived`, `forks` and
   `hide cloned` (keeps only what is left to clone).
 - **Releases**: none; the panel says so.
+
+On the PRs and the Issues tabs, **each repo keeps its own filters**: changing
+`repo` brings back those you left there, labels included, even after a restart.
+A repo you never filtered starts without any filter, and `all` has its own set.
+
+`enter` on `label(s)` lists the labels of the selected repo (on `all`, choose
+a repo first):
+
+| Key          | Action                                             |
+|--------------|----------------------------------------------------|
+| any text     | narrow the list to the names holding it            |
+| `↑/↓`        | choose a label                                     |
+| `space`      | tick / untick it                                   |
+| `enter`      | filter on the ticked labels (a row must have them all) |
+| `esc`        | close, the filter unchanged                        |
+
+The labels load in the background on the first opening, then stay in memory
+until you quit.
 
 ### Columns panel (`c`)
 
@@ -419,8 +437,8 @@ them at startup:
 
 | File                | What                                              |
 |---------------------|---------------------------------------------------|
-| `filters.json`      | the PR filters                                    |
-| `issuefilters.json` | the issue filters                                 |
+| `filters.json`      | the PR filters, per repo                          |
+| `issuefilters.json` | the issue filters, per repo                       |
 | `repos.json`        | the Repos tab's owner (not its boxes)             |
 | `columns.json`      | every tab's column order and hidden columns       |
 | `refresh.json`      | the auto-refresh pace                             |
@@ -428,13 +446,14 @@ them at startup:
 A column added by a future version is appended to your saved layout instead of
 resetting it.
 
-That memory is **global**, while the `repo` filter names a folder inside the
-one you are scanning. So gh-ui checks it against what is actually there before
-every load: a selection that this folder does not hold is dropped, and the
-status line says which one (`repo "api" is not here, showing all`, on the
-PRs and the Issues tabs alike) instead of
-leaving you with an empty table. The saved file is left untouched, so the
-selection still applies in the folder you made it for.
+The filters are filed under each repo's full path, so two `api` folders in
+different places do not mix. The **selected** repo is global, though, and names
+a folder inside the one you are scanning. So gh-ui checks it against what is
+actually there before every load: a selection that this folder does not hold is
+dropped, and the status line says which one (`repo "api" is not here, showing
+all`, on the PRs and the Issues tabs alike) instead of leaving you with an empty
+table. The saved file is left untouched, so the selection still applies in the
+folder you made it for.
 
 ## Development
 
@@ -458,7 +477,9 @@ real account. `./demo/record.sh --shell` opens the same setup in a shell.
 | `app.rs`        | application state and its logic                             |
 | `model.rs`      | data structures (`Pr`, `Run`, deserialization of `gh` JSON) |
 | `detail/`       | the detail view (`enter`): `mod.rs` the view, its sections and the PR's detail; `markdown.rs` the rendering of bodies and comments; `issue.rs`, `run.rs`, `release.rs` the others' |
-| `filters.rs`    | the PR filters: state, `gh` args, persistence               |
+| `filters.rs`    | the PR filters: state, `gh` args                            |
+| `memory.rs`     | each repo's own PR and issue filters: swap, persistence     |
+| `labels.rs`     | the label picker's state                                    |
 | `runfilters.rs` | the Actions filters, applied in memory                      |
 | `issues.rs`     | the Issues tab: issue model, filters, linked PRs            |
 | `repos.rs`      | the Repos tab: clone states, ticks, the clone batch         |

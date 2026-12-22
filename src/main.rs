@@ -6,6 +6,8 @@ mod fetch;
 mod filters;
 mod gh;
 mod issues;
+mod labels;
+mod memory;
 mod model;
 mod pages;
 mod refresh;
@@ -141,12 +143,14 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
             match event::read()? {
                 // A key was pressed (we ignore releases).
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    // Seven modes, by priority: input, yes/no prompt, help,
-                    // detail, filters, columns, normal.
+                    // Eight modes, by priority: input, yes/no prompt, label
+                    // picker, help, detail, filters, columns, normal.
                     if app.is_input_mode() {
                         handle_input_key(app, key.code);
                     } else if app.confirm.is_some() {
                         handle_confirm_key(app, key.code);
+                    } else if app.label_picker.is_some() {
+                        handle_label_picker_key(app, key.code);
                     } else if app.show_help {
                         app.toggle_help(); // any key closes the help
                     } else if app.detail.is_some() {
@@ -270,6 +274,27 @@ fn handle_filter_panel_key(app: &mut App, code: KeyCode) {
     }
 }
 
+/// Keys in the label picker. The letters narrow the list, so only the arrows
+/// move, and `q` types a q.
+fn handle_label_picker_key(app: &mut App, code: KeyCode) {
+    match code {
+        KeyCode::Esc => return app.close_label_picker(),
+        KeyCode::Enter => return app.commit_label_picker(),
+        _ => {}
+    }
+    let Some(picker) = &mut app.label_picker else {
+        return;
+    };
+    match code {
+        KeyCode::Down => picker.down(),
+        KeyCode::Up => picker.up(),
+        KeyCode::Char(' ') => picker.toggle(),
+        KeyCode::Backspace => picker.backspace(),
+        KeyCode::Char(c) => picker.push(c),
+        _ => {}
+    }
+}
+
 /// Shortcuts of the column panel (key `c`). The list is vertical but the table
 /// is horizontal: the top of the list is the leftmost column, so `↑`/`k` moves
 /// (the cursor, or the grabbed column) towards the LEFT, `↓`/`j` towards the
@@ -322,7 +347,7 @@ fn handle_column_panel_key(app: &mut App, code: KeyCode) {
     }
 }
 
-/// Keys in text input mode (author / label / search).
+/// Keys in text input mode (author / search).
 fn handle_input_key(app: &mut App, code: KeyCode) {
     match code {
         KeyCode::Esc => app.input_cancel(),
@@ -398,6 +423,29 @@ mod tests {
                 version: "v0.5.2".to_string()
             })
         );
+    }
+
+    /// In the label picker the letters are text, `q`, `j` and `k` included.
+    #[test]
+    fn letters_narrow_the_label_picker_and_space_ticks() {
+        let mut app = App::new(PathBuf::from("."));
+        let known = ["quick win".to_string(), "bug".to_string()];
+        app.label_picker = Some(labels::LabelPicker::new(
+            "api".to_string(),
+            &[],
+            Some(&known),
+        ));
+        for key in ['q', 'u', ' '] {
+            handle_label_picker_key(&mut app, KeyCode::Char(key));
+        }
+
+        assert!(!app.should_quit);
+        let picker = app.label_picker.as_ref().unwrap();
+        assert_eq!(picker.search, "qu");
+        assert_eq!(picker.rows(), [("quick win", true)]);
+
+        handle_label_picker_key(&mut app, KeyCode::Esc);
+        assert!(app.label_picker.is_none());
     }
 
     /// The detail view keeps the header, chip included: `U` works there too.

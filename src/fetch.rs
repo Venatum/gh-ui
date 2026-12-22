@@ -98,6 +98,13 @@ pub struct DetailResult {
     pub detail: Result<Box<Detail>, String>,
 }
 
+/// One repo's labels, for the label picker.
+pub struct LabelsResult {
+    pub repo: String,
+    /// `Err` carries `gh`'s message, shown in the picker.
+    pub labels: Result<Vec<String>, String>,
+}
+
 /// What the background thread returns: PRs, runs, or both at once.
 pub enum Loaded {
     Prs(FetchResult),
@@ -121,6 +128,9 @@ pub enum Loaded {
     Repos(ReposResult),
     /// The account's orgs, for the owner picker; empty when `gh` failed.
     Orgs(Vec<String>),
+    /// A repo's labels. Not a load of the list: the picker shows its own
+    /// "Loading…" and nothing else waits for it.
+    Labels(LabelsResult),
     /// One step of a clone batch.
     Clone(CloneEvent),
     /// The folder's open issues (Issues tab). Not a `Job`: the issues have
@@ -289,6 +299,14 @@ pub fn spawn_repos(root: PathBuf, owner: String, filters: RepoFilters, tx: Sende
 pub fn spawn_issues(root: PathBuf, filters: IssueFilters, tx: Sender<Loaded>) {
     thread::spawn(move || {
         let _ = tx.send(Loaded::Issues(load_issues(&root, &filters)));
+    });
+}
+
+/// Loads `repo`'s labels in the background, for the label picker.
+pub fn spawn_labels(root: PathBuf, repo: String, tx: Sender<Loaded>) {
+    thread::spawn(move || {
+        let labels = gh::fetch_labels(&root.join(&repo)).map_err(|e| e.to_string());
+        let _ = tx.send(Loaded::Labels(LabelsResult { repo, labels }));
     });
 }
 

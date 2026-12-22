@@ -1,7 +1,8 @@
 //! The filters: their state, how we evolve them from the keyboard, how we
-//! translate them into `gh` arguments, and how we save/reload them.
+//! translate them into `gh` arguments, and the format they are saved in (by
+//! `memory.rs`, one set per repo).
 
-use crate::config;
+use crate::memory::RepoFilters;
 use serde::{Deserialize, Serialize};
 
 /// Time window, equivalent to `--since`.
@@ -226,10 +227,35 @@ impl AuthorFilter {
     }
 }
 
-/// The repo selection after `current`: all → repo0 → repo1 → … → all.
-/// Free functions rather than `Filters` methods: the issue filters hold a
-/// selection of their own and cycle it the same way.
-pub fn next_repo(current: Option<&str>, repos: &[String]) -> Option<String> {
+/// One `--label` per label (`gh` combines them with AND). `gh` reads each
+/// value as a line of CSV: a comma would split the name in two and a quote
+/// be refused, unless the name is itself quoted. Shared by the PR and the
+/// issue filters.
+pub fn push_label_args(labels: &[String], args: &mut Vec<String>) {
+    for label in labels {
+        args.push("--label".to_string());
+        args.push(if label.contains([',', '"']) {
+            format!("\"{}\"", label.replace('"', "\"\""))
+        } else {
+            label.clone()
+        });
+    }
+}
+
+/// The repo selection next to `current`, in the arrows' direction. Free
+/// functions rather than methods: the PR and the issue filters each hold a
+/// selection, and only `FilterMemory::switch` may change it, as each repo has
+/// its own filters.
+pub fn step_repo(current: Option<&str>, repos: &[String], forward: bool) -> Option<String> {
+    if forward {
+        next_repo(current, repos)
+    } else {
+        prev_repo(current, repos)
+    }
+}
+
+/// all → repo0 → repo1 → … → all.
+fn next_repo(current: Option<&str>, repos: &[String]) -> Option<String> {
     match current {
         None => repos.first().cloned(),
         Some(current) => match repos.iter().position(|r| r == current) {
@@ -242,7 +268,7 @@ pub fn next_repo(current: Option<&str>, repos: &[String]) -> Option<String> {
 }
 
 /// Same cycle, backwards: all → last → … → repo0 → all.
-pub fn prev_repo(current: Option<&str>, repos: &[String]) -> Option<String> {
+fn prev_repo(current: Option<&str>, repos: &[String]) -> Option<String> {
     match current {
         None => repos.last().cloned(),
         Some(current) => match repos.iter().position(|r| r == current) {
@@ -252,26 +278,20 @@ pub fn prev_repo(current: Option<&str>, repos: &[String]) -> Option<String> {
     }
 }
 
-/// Drops a repo selection that this folder does not hold, and returns the
-/// name we let go. The config is global while a selection names a folder,
-/// so a selection made in `~/dev/perso` would filter EVERYTHING out once
-/// gh-ui is pointed at `~/dev/client` — with nothing on screen saying why.
+/// The selected repo, if this folder does not hold it. The settings are
+/// global while a selection names a folder, so a selection made in
+/// `~/dev/perso` would filter EVERYTHING out once gh-ui is pointed at
+/// `~/dev/client` — with nothing on screen saying why.
 ///
 /// An empty `repos` is left alone on purpose: it means either an empty
 /// folder or a `read_dir` that failed, and there is nothing to show in
-/// either case. Nor does the caller save afterwards: the selection stays
-/// valid in the folder it was made for, and each run repairs itself in
-/// memory.
-pub fn reconcile_repo_selection(
-    selection: &mut Option<String>,
-    repos: &[String],
-) -> Option<String> {
-    if repos.is_empty() {
-        return None;
-    }
-    // `take_if` hands us the value only when the closure says so, leaving
-    // the selection as `None` in that case — exactly the fallback we want.
-    selection.take_if(|sel| !repos.contains(sel))
+/// either case. Nor does the caller save after falling back to "all": the
+/// selection stays valid in the folder it was made for, and each run repairs
+/// itself in memory.
+pub fn missing_repo(selection: Option<&str>, repos: &[String]) -> Option<String> {
+    selection
+        .filter(|sel| !repos.is_empty() && !repos.iter().any(|repo| repo == sel))
+        .map(str::to_string)
 }
 
 /// The set of active filters. `Default` gives the "everything, nothing checked" state.
@@ -293,7 +313,9 @@ pub struct Filters {
     /// The `review:` qualifier: GitHub's review decision. Single value.
     pub review: ReviewFilter,
     pub since: Since,
-    /// `None` = all repos; `Some(name)` = a single one.
+    /// `None` = all repos; `Some(name)` = a single one. Changed through
+    /// `FilterMemory::switch`: each repo has its own filters.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
     /// Filter by labels (logical AND). Empty = no filter.
     pub labels: Vec<String>,
@@ -339,21 +361,6 @@ impl Filters {
         self.since = self.since.prev();
     }
 
-    /// Scrolls through the repo selection: all → repo0 → repo1 → … → all.
-    pub fn cycle_repo(&mut self, repos: &[String]) {
-        self.repo = next_repo(self.repo.as_deref(), repos);
-    }
-
-    /// Same cycle, backwards: all → last → … → repo0 → all.
-    pub fn cycle_repo_prev(&mut self, repos: &[String]) {
-        self.repo = prev_repo(self.repo.as_deref(), repos);
-    }
-
-    /// See `reconcile_repo_selection`.
-    pub fn reconcile_repo(&mut self, repos: &[String]) -> Option<String> {
-        reconcile_repo_selection(&mut self.repo, repos)
-    }
-
     /// The part of the summary that ALSO applies to the Actions tab.
     /// Today only the repo filter restricts both flows.
     pub fn summary_common(&self) -> String {
@@ -394,11 +401,6 @@ impl Filters {
         self.author = AuthorFilter::parse(text);
     }
 
-    /// Stores the labels from an input (separated by spaces).
-    pub fn set_labels(&mut self, value: &str) {
-        self.labels = value.split_whitespace().map(str::to_string).collect();
-    }
-
     /// Translates the filters into `gh pr list` arguments (except the repo, which
     /// is handled elsewhere since it chooses WHICH directories to scan). Reproduces
     /// the script's logic.
@@ -413,10 +415,7 @@ impl Filters {
         }
 
         // Labels: one `--label` per label (gh combines them with AND).
-        for label in &self.labels {
-            args.push("--label".to_string());
-            args.push(label.clone());
-        }
+        push_label_args(&self.labels, &mut args);
 
         if let Some(updated) = self.since.updated_qualifier() {
             search.push(updated);
@@ -438,37 +437,19 @@ impl Filters {
         }
         args
     }
-
-    // --- persistence ---
-
-    /// Reloads the filters, or returns the default values if missing/unreadable.
-    pub fn load() -> Self {
-        // `let ... else`: if the config can't be found, we bail out returning
-        // the defaults. Otherwise we continue with `path`.
-        let Some(path) = config::path("filters.json") else {
-            return Self::default();
-        };
-        match std::fs::read_to_string(&path) {
-            Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
-            Err(_) => Self::default(),
-        }
-    }
-
-    /// Saves the filters as JSON (silent on failure).
-    pub fn save(&self) {
-        let Some(path) = config::path("filters.json") else {
-            return;
-        };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(&path, json);
-        }
-    }
 }
 
-// `#[cfg(test)]`: this module is compiled ONLY for `cargo test`.
+impl RepoFilters for Filters {
+    fn repo(&self) -> Option<&str> {
+        self.repo.as_deref()
+    }
+    fn set_repo(&mut self, repo: Option<String>) {
+        self.repo = repo;
+    }
+    fn clear_labels(&mut self) {
+        self.labels.clear();
+    }
+}
 
 /// A named set of filter values, applied on top of the filters — what
 /// `gh pr status` does with its fixed "mine" / "review requested" queries. A
@@ -568,6 +549,7 @@ fn legacy_author(author: &serde_json::Value, mode: LegacyMode, not_mine: bool) -
     }
 }
 
+// `#[cfg(test)]`: this module is compiled ONLY for `cargo test`.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,40 +682,42 @@ mod tests {
     }
 
     #[test]
-    fn cycle_repo_wraps_from_all_to_all() {
-        let repos = vec!["a".to_string(), "b".to_string()];
-        let mut f = Filters::default();
-        assert_eq!(f.repo, None);
-        f.cycle_repo(&repos);
-        assert_eq!(f.repo.as_deref(), Some("a"));
-        f.cycle_repo(&repos);
-        assert_eq!(f.repo.as_deref(), Some("b"));
-        f.cycle_repo(&repos);
-        assert_eq!(f.repo, None); // after the last, back to "all"
+    fn the_repo_cycles_through_the_folder_both_ways() {
+        let repos = ["a".to_string(), "b".to_string()];
+        let forward = |current| step_repo(current, &repos, true);
+        assert_eq!(forward(None).as_deref(), Some("a"));
+        assert_eq!(forward(Some("a")).as_deref(), Some("b"));
+        assert_eq!(forward(Some("b")), None); // after the last, back to "all"
+
+        let back = |current| step_repo(current, &repos, false);
+        assert_eq!(back(None).as_deref(), Some("b")); // all → last
+        assert_eq!(back(Some("b")).as_deref(), Some("a"));
+        assert_eq!(back(Some("a")), None); // first → all
     }
 
     #[test]
-    fn cycle_repo_prev_wraps_backwards() {
-        let repos = vec!["a".to_string(), "b".to_string()];
-        let mut f = Filters::default();
-        assert_eq!(f.repo, None);
-        f.cycle_repo_prev(&repos);
-        assert_eq!(f.repo.as_deref(), Some("b")); // all → last
-        f.cycle_repo_prev(&repos);
-        assert_eq!(f.repo.as_deref(), Some("a"));
-        f.cycle_repo_prev(&repos);
-        assert_eq!(f.repo, None); // first → all
+    fn a_label_is_one_value_for_gh_whatever_it_holds() {
+        let labels = ["good first issue", "a,b", "say \"hi\""].map(str::to_string);
+        let mut args = Vec::new();
+        push_label_args(&labels, &mut args);
+        assert_eq!(
+            args,
+            [
+                "--label",
+                "good first issue",
+                "--label",
+                "\"a,b\"",
+                "--label",
+                "\"say \"\"hi\"\"\"",
+            ]
+        );
     }
 
     #[test]
-    fn cycle_repo_without_repos_stays_all() {
+    fn cycling_without_repos_stays_all() {
         // repo that no longer exists, and no list of repos available
-        let mut f = Filters {
-            repo: Some("ghost".to_string()),
-            ..Default::default()
-        };
-        f.cycle_repo(&[]);
-        assert_eq!(f.repo, None);
+        assert_eq!(step_repo(Some("ghost"), &[], true), None);
+        assert_eq!(step_repo(Some("ghost"), &[], false), None);
     }
 
     #[test]
@@ -743,15 +727,6 @@ mod tests {
         assert_eq!(f.author, AuthorFilter::IsNot("octocat".to_string()));
         f.set_author("   ");
         assert_eq!(f.author, AuthorFilter::Any); // empty input → no filter
-    }
-
-    #[test]
-    fn set_labels_splits_on_whitespace() {
-        let mut f = Filters::default();
-        f.set_labels("  bug   api ");
-        assert_eq!(f.labels, vec!["bug".to_string(), "api".to_string()]);
-        f.set_labels("");
-        assert!(f.labels.is_empty());
     }
 
     #[test]
@@ -792,27 +767,11 @@ mod tests {
     /// gh-ui at another folder would keep filtering on a repo that is not
     /// there, silently emptying both tabs. This is the guard against that.
     #[test]
-    fn a_repo_missing_from_the_folder_is_dropped() {
-        let mut filters = Filters {
-            repo: Some("api".to_string()),
-            ..Filters::default()
-        };
-        let here = vec!["docs".to_string(), "web".to_string()];
-
-        assert_eq!(filters.reconcile_repo(&here), Some("api".to_string()));
-        assert_eq!(filters.repo, None, "it must fall back to all repos");
-    }
-
-    #[test]
-    fn a_repo_still_present_is_kept() {
-        let mut filters = Filters {
-            repo: Some("web".to_string()),
-            ..Filters::default()
-        };
-        let here = vec!["docs".to_string(), "web".to_string()];
-
-        assert_eq!(filters.reconcile_repo(&here), None);
-        assert_eq!(filters.repo, Some("web".to_string()));
+    fn a_repo_missing_from_the_folder_is_named() {
+        let here = ["docs".to_string(), "web".to_string()];
+        assert_eq!(missing_repo(Some("api"), &here).as_deref(), Some("api"));
+        assert_eq!(missing_repo(Some("web"), &here), None);
+        assert_eq!(missing_repo(None, &here), None, "all is always there");
     }
 
     /// No repo discovered means either an empty folder or a `read_dir` that
@@ -820,20 +779,7 @@ mod tests {
     /// nothing, and there is no PR to show either way.
     #[test]
     fn an_empty_repo_list_leaves_the_selection_alone() {
-        let mut filters = Filters {
-            repo: Some("api".to_string()),
-            ..Filters::default()
-        };
-
-        assert_eq!(filters.reconcile_repo(&[]), None);
-        assert_eq!(filters.repo, Some("api".to_string()));
-    }
-
-    #[test]
-    fn no_selection_is_nothing_to_reconcile() {
-        let mut filters = Filters::default();
-        assert_eq!(filters.reconcile_repo(&["web".to_string()]), None);
-        assert_eq!(filters.repo, None);
+        assert_eq!(missing_repo(Some("api"), &[]), None);
     }
 
     #[test]
@@ -1039,7 +985,7 @@ mod tests {
 
     // --- saved file ---
 
-    /// Reads a saved file the way `Filters::load` does.
+    /// Reads a saved file the way `FilterMemory` does.
     fn from_file(json: &str) -> Filters {
         serde_json::from_str(json).expect("a readable filters file")
     }

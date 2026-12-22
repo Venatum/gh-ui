@@ -76,6 +76,12 @@ case "${1:-} ${2:-}" in
       | {state: "OPEN", stateReason: null, body: "", comments: []} + . + $extra
       | '"$ago_dates"
     exit ;;
+  # Every label the repo's PRs and issues carry.
+  "label list")
+    repo="$(basename "$PWD")"
+    jq -s '[.[][].labels[]? | {name}] | unique' \
+      "$fixtures/prs/$repo.json" "$fixtures/issues/$repo.json"
+    exit ;;
   "release list") file="$fixtures/releases/$(basename "$PWD").json" ;;
   # `release view [-- tag]`: one release and the page GitHub would give.
   # No tag asks for GitHub's "Latest"; a repo without one, as for real,

@@ -10,6 +10,7 @@ use crate::detail::{Context, DetailView, section_bar, section_lines};
 use crate::filters::{AuthorFilter, Filters};
 use crate::gh::PR_PAGE;
 use crate::issues::IssueFilters;
+use crate::labels::{LabelLoad, LabelPicker};
 use crate::pages::PrRow;
 use crate::refresh::{self, AutoRefresh};
 use crate::repos::RepoFilters;
@@ -20,7 +21,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Cell, Clear, Padding, Paragraph, Row, Table, Wrap};
+use ratatui::widgets::{Block, Cell, Clear, List, Padding, Paragraph, Row, Table, Wrap};
 use std::time::Duration;
 
 /// Width (in columns) of the centered overlays.
@@ -28,8 +29,14 @@ const FILTER_PANEL_WIDTH: u16 = 58;
 const COLUMN_PANEL_WIDTH: u16 = 54;
 const HELP_WIDTH: u16 = 64;
 
-/// What an empty text filter reads in the panel.
-const EMPTY_TEXT_FILTER: &str = "(empty)  ⏎ edit";
+const LABEL_PICKER_WIDTH: u16 = 58;
+/// Most labels the picker shows at once; the others scroll.
+const LABEL_PICKER_ROWS: usize = 12;
+
+/// What the label filter reads in the panel while empty.
+const NO_LABEL_FILTER: &str = "(none)  ⏎ choose";
+/// The same on "all": labels belong to a repo.
+const LABELS_NEED_A_REPO: &str = "(choose a repo first)";
 
 /// The column panel's hint, while browsing (the default mode). Named so a
 /// test can build the exact same `Line` the panel renders without needing an
@@ -60,6 +67,9 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     // Overlays, drawn on top of the rest.
     if app.filter_panel_open {
         render_filter_panel(frame, app, frame.area());
+    }
+    if let Some(picker) = app.label_picker.as_mut() {
+        render_label_picker(frame, picker, frame.area());
     }
     if app.column_panel_open {
         render_column_panel(frame, app, frame.area());
@@ -591,7 +601,6 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     if let Some(kind) = app.input_kind {
         let prompt = match kind {
             InputKind::Author => "author",
-            InputKind::Label => "label(s)",
             InputKind::Search => "search",
         };
         let line = Line::from(vec![
@@ -640,7 +649,7 @@ fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
 fn input_hint(kind: InputKind) -> &'static str {
     match kind {
         InputKind::Search => "   (live · enter: keep · esc: clear)",
-        InputKind::Author | InputKind::Label => "   (enter: confirm · esc: cancel)",
+        InputKind::Author => "   (enter: confirm · esc: cancel)",
     }
 }
 
@@ -716,6 +725,81 @@ fn render_filter_panel(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(
         Paragraph::new(lines).block(Block::bordered().title(" Filters ")),
         popup,
+    );
+}
+
+/// The label picker, over the filter panel: what was typed, the labels it
+/// keeps, and the keys.
+fn render_label_picker(frame: &mut Frame, picker: &mut LabelPicker, area: Rect) {
+    let dim = Style::new().fg(Color::DarkGray);
+    // What to say under the search, besides the labels themselves.
+    let note = match &picker.load {
+        LabelLoad::Loading => Some(Text::styled(" Loading…", dim)),
+        LabelLoad::Failed(message) => Some(Text::styled(
+            format!(" {message}"),
+            Style::new().fg(Color::Red),
+        )),
+        LabelLoad::Ready if picker.is_empty() => {
+            Some(Text::styled(" This repo has no labels", dim))
+        }
+        LabelLoad::Ready if picker.rows().is_empty() => Some(Text::styled(" No match", dim)),
+        LabelLoad::Ready => None,
+    };
+    // `gh`'s message may be long: it wraps, on three lines at most.
+    let note_height = match &picker.load {
+        LabelLoad::Failed(_) => 3,
+        _ => u16::from(note.is_some()),
+    };
+
+    // A constant height while typing: the popup must not jump around.
+    let list_height = LABEL_PICKER_ROWS as u16;
+    // Borders, search, blank line, two lines of hints.
+    let height = list_height + 6;
+    let popup = centered_rect(LABEL_PICKER_WIDTH, height, area);
+    let block = Block::bordered().title(format!(" Labels · {} ", picker.repo));
+    // On a short terminal the list gives way first, not the hints.
+    let [search, note_area, list, _, hints] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(note_height),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Length(2),
+    ])
+    .areas(block.inner(popup));
+
+    let rows: Vec<Line> = picker
+        .rows()
+        .into_iter()
+        .map(|(name, ticked)| Line::raw(format!("{} {name}", toggle_box(ticked))))
+        .collect();
+    let rows = List::new(rows)
+        .highlight_symbol("▸ ")
+        .highlight_style(Style::new().fg(Color::Black).bg(Color::Cyan));
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+    frame.render_widget(
+        Line::from(vec![
+            Span::styled(" > ", Style::new().fg(Color::Yellow)),
+            Span::raw(picker.search.as_str()),
+            Span::styled("▏", Style::new().fg(Color::Yellow)), // cursor
+        ]),
+        search,
+    );
+    if let Some(note) = note {
+        frame.render_widget(Paragraph::new(note).wrap(Wrap { trim: false }), note_area);
+    }
+    // Not when empty: ratatui would then unselect the row, and the cursor
+    // would be missing once the labels land.
+    if !rows.is_empty() {
+        frame.render_stateful_widget(rows, list, &mut picker.list);
+    }
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::styled(" ↑↓ move · space tick · ⏎ apply", dim),
+            Line::styled(" type to narrow · esc cancel", dim),
+        ]),
+        hints,
     );
 }
 
@@ -847,13 +931,7 @@ fn field_value(field: FilterField, f: &Filters, rf: &RunFilters, rpf: &RepoFilte
         FilterField::ReviewAsked => toggle_box(f.review_requested),
         FilterField::Repo => format!("◂ {} ▸", f.repo.as_deref().unwrap_or("all")),
         FilterField::Author => format!("◂ {} ▸", author_label(&f.author)),
-        FilterField::Label => {
-            if f.labels.is_empty() {
-                EMPTY_TEXT_FILTER.to_string()
-            } else {
-                f.labels.join(" ")
-            }
-        }
+        FilterField::Label => labels_value(f.repo.as_deref(), &f.labels),
         // Issues tab only: drawn by `issue_field_value`.
         FilterField::Assignee => String::new(),
     }
@@ -875,10 +953,19 @@ fn issue_field_value(field: FilterField, f: &IssueFilters) -> String {
         FilterField::Author => format!("◂ {} ▸", author_label(&f.author)),
         FilterField::Assignee => format!("◂ {} ▸", f.assignee.label()),
         FilterField::Since => format!("◂ {} ▸", f.since.label()),
-        FilterField::Label if f.labels.is_empty() => EMPTY_TEXT_FILTER.to_string(),
-        FilterField::Label => f.labels.join(" "),
+        FilterField::Label => labels_value(f.repo.as_deref(), &f.labels),
         // Not an Issues row.
         _ => String::new(),
+    }
+}
+
+/// The `Label` row's value, on the PRs and the Issues tabs.
+fn labels_value(repo: Option<&str>, labels: &[String]) -> String {
+    match repo {
+        None => LABELS_NEED_A_REPO.to_string(),
+        Some(_) if labels.is_empty() => NO_LABEL_FILTER.to_string(),
+        // A comma: a label may hold spaces.
+        Some(_) => labels.join(", "),
     }
 }
 
@@ -1243,7 +1330,6 @@ mod tests {
             input_hint(InputKind::Search),
             "   (live · enter: keep · esc: clear)"
         );
-        assert_eq!(input_hint(InputKind::Author), input_hint(InputKind::Label));
         assert!(input_hint(InputKind::Author).contains("cancel"));
     }
 
@@ -1720,6 +1806,105 @@ mod tests {
         assert_eq!(issue_field_value(FilterField::Assignee, &f), "◂ nobody ▸");
         assert_eq!(issue_field_value(FilterField::Repo, &f), "◂ api ▸");
         assert_eq!(issue_field_value(FilterField::Author, &f), "◂ any ▸");
-        assert_eq!(issue_field_value(FilterField::Label, &f), EMPTY_TEXT_FILTER);
+        assert_eq!(issue_field_value(FilterField::Label, &f), NO_LABEL_FILTER);
+    }
+
+    // --- label picker ---
+
+    /// The picker drawn on a `width`×`height` terminal, one string per row.
+    fn picker_text(picker: &mut LabelPicker, width: u16, height: u16) -> Vec<String> {
+        let text = render_to_text(width, height, |frame| {
+            render_label_picker(frame, picker, frame.area());
+        });
+        let cells: Vec<char> = text.chars().collect();
+        cells
+            .chunks(width as usize)
+            .map(|row| row.iter().collect())
+            .collect()
+    }
+
+    fn labels(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn the_label_picker_shows_the_search_the_ticks_and_the_cursor() {
+        let known = labels(&["bug", "build", "ui"]);
+        let mut picker = LabelPicker::new("api".to_string(), &labels(&["bug"]), Some(&known));
+        picker.push('b');
+        picker.push('u');
+        picker.down();
+        let screen = picker_text(&mut picker, 80, 24).join("\n");
+
+        for expected in [
+            "Labels · api",
+            "> bu",
+            "  [x] bug",
+            "▸ [ ] build",
+            "space tick",
+        ] {
+            assert!(screen.contains(expected), "no {expected:?} in\n{screen}");
+        }
+        assert!(!screen.contains("[ ] ui"), "narrowed out:\n{screen}");
+    }
+
+    #[test]
+    fn the_label_picker_says_why_it_has_nothing_to_show() {
+        let screen = |picker: &mut LabelPicker| picker_text(picker, 80, 24).join("\n");
+
+        let mut picker = LabelPicker::new("api".to_string(), &labels(&["bug"]), None);
+        let loading = screen(&mut picker);
+        assert!(loading.contains("Loading…"));
+        assert!(loading.contains("[x] bug"), "usable meanwhile:\n{loading}");
+
+        picker.loaded(Err("`gh label list` failed: no network"));
+        let failed = screen(&mut picker);
+        assert!(failed.contains("no network"), "{failed}");
+        assert!(failed.contains("[x] bug"), "{failed}");
+
+        let mut picker = LabelPicker::new("api".to_string(), &[], Some(&[]));
+        assert!(screen(&mut picker).contains("This repo has no labels"));
+
+        let mut picker = LabelPicker::new("api".to_string(), &[], Some(&labels(&["bug"])));
+        picker.push('z');
+        assert!(screen(&mut picker).contains("No match"));
+    }
+
+    /// Drawing an empty list makes ratatui forget the selected row: the cursor
+    /// must still be there once the labels land.
+    #[test]
+    fn the_label_cursor_survives_the_loading_screen() {
+        let mut picker = LabelPicker::new("api".to_string(), &[], None);
+        picker_text(&mut picker, 80, 24);
+        picker.loaded(Ok(&labels(&["bug", "ui"])));
+        let screen = picker_text(&mut picker, 80, 24).join("\n");
+        assert!(screen.contains("▸ [ ] bug"), "{screen}");
+    }
+
+    /// However short the terminal, the row under the cursor is on screen.
+    #[test]
+    fn a_long_label_list_scrolls_to_the_cursor_even_on_a_short_terminal() {
+        let known: Vec<String> = (0..50).map(|i| format!("label-{i:02}")).collect();
+        for height in [24, 10] {
+            let mut picker = LabelPicker::new("api".to_string(), &[], Some(&known));
+            for _ in 0..49 {
+                picker.down();
+            }
+            let screen = picker_text(&mut picker, 80, height).join("\n");
+            assert!(screen.contains("▸ [ ] label-49"), "{height}:\n{screen}");
+        }
+        // Too short for any row at all: nothing to see, but no panic.
+        let mut picker = LabelPicker::new("api".to_string(), &[], Some(&known));
+        picker_text(&mut picker, 20, 3);
+    }
+
+    #[test]
+    fn the_label_row_asks_for_a_repo_first() {
+        assert_eq!(labels_value(None, &[]), LABELS_NEED_A_REPO);
+        assert_eq!(labels_value(Some("api"), &[]), NO_LABEL_FILTER);
+        assert_eq!(
+            labels_value(Some("api"), &labels(&["bug", "good first issue"])),
+            "bug, good first issue"
+        );
     }
 }

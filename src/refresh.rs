@@ -77,7 +77,7 @@ pub struct RefreshSettings {
 
 impl RefreshSettings {
     /// Reloads the settings, falling back to the defaults if the file is
-    /// missing or unreadable — the same lenient behaviour as `Filters::load`.
+    /// missing or unreadable — the same lenient behaviour as `FilterMemory::load`.
     pub fn load() -> Self {
         let Some(path) = config::path("refresh.json") else {
             return Self::default();
